@@ -17,9 +17,14 @@ app.jinja_env.globals["time_str"] = lambda ts: time.strftime(
 
 @app.before_request
 def _reap_before_read() -> None:
-    """任何抓取先回收僵尸任务：强停后下一次抓取即在途数即剔除。"""
+    """任何抓取先回收僵尸任务：强停后下一次抓取即在途数即剔除。
+
+    领单（api_claim）同样先回收：断线超过心跳超时的 worker 在恢复领单时，
+    其旧在途单已在进入领取逻辑前被判 INTERRUPTED，迟到重试因此确定性地
+    收到“作废”而不是把旧单捡回来。
+    """
     if request.method == "GET" or request.endpoint in (
-        "create_task_view", "api_create_task",
+        "create_task_view", "api_create_task", "api_claim",
     ):
         reaped = db.reaped_task_paths()
         if reaped:
@@ -112,11 +117,18 @@ def api_claim():
     worker_id = payload.get("worker_id", "")
     if worker_id not in config.WORKER_IDS:
         abort(400, "unknown worker")
-    db.heartbeat(worker_id)
-    task = db.claim_task(worker_id)
-    if task is None:
-        return jsonify({"error": "no task"}), 404
-    return jsonify(task)
+    # claim_id 是本次领取的幂等号：回包丢失后 worker 用同一号码重试，
+    # web 据此返回原派单结果，而不是重新派单
+    claim_id = payload.get("claim_id") or None
+    kind, result = db.claim_task(worker_id, claim_id)
+    if kind in ("assigned", "resumed"):
+        task = dict(result)
+        task["resumed"] = kind == "resumed"
+        return jsonify(task)
+    if kind == "void":
+        # 原单已完成或已被回收：本次领取作废，不复工也不领走下一单
+        return jsonify({"error": "claim void", **result}), 409
+    return jsonify({"error": "no task"}), 404
 
 
 @app.post("/api/tasks/<task_id>/finish")

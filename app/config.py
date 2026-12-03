@@ -17,7 +17,12 @@ SAMPLE_LOGS = {
     "app.log.3": 60000,       # 约 7.2 MB，压缩期间强停可稳定复现中断
 }
 
-WORKER_IDS = ("archiver-1", "archiver-2")
+# 可用归档进程 id；e2e 会追加一个无进程的 test-worker 用于 API 级断言
+WORKER_IDS = tuple(
+    w.strip()
+    for w in os.environ.get("WORKER_IDS", "archiver-1,archiver-2").split(",")
+    if w.strip()
+)
 
 # 状态枚举
 PENDING = "PENDING"

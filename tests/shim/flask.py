@@ -341,7 +341,13 @@ class Flask:
             for fn in self._before:
                 fn()
             result = handler(**kwargs)
-            resp = result if isinstance(result, _Response) else _Response(result)
+            if isinstance(result, tuple):
+                # Flask 习惯用法：return jsonify(...), 404
+                body, status = result[0], result[1]
+                resp = body if isinstance(body, _Response) else _Response(body)
+                resp.status = status
+            else:
+                resp = result if isinstance(result, _Response) else _Response(result)
         except _Response as r:
             resp = r
         except Exception as exc:

@@ -3,6 +3,10 @@
 设计要点：
 - 全部状态集中在 web 服务的单个 SQLite 文件中，两个 worker 无状态，只通过
   HTTP 与 web 交互。worker 被 SIGKILL 后不会留下任何锁或损坏的内存状态。
+- 领单幂等：worker 每次领取携带 claim_id，web 把“claim_id -> 已派任务”
+  落入 claims 表（仅派到单才记录）。领单回包丢失后，worker 用同一
+  claim_id 重试即可取回原单继续压缩；web 重启后记录仍在。原单已完成或
+  被回收时，迟到的重试返回作废（既不复工也不领走下一单）。
 - 累计归档数 archived_total 只在任务发布（DONE）那一刻 +1，用
   ``WHERE status != 'DONE'`` 条件保证同一任务只计一次；进程重启后数值随
   数据库保留。
@@ -63,6 +67,17 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         INSERT OR IGNORE INTO counters(name, value) VALUES ('archived_total', 0);
 
+        -- 领单幂等记录：claim_id -> 已派任务。worker 每次领取生成一个
+        -- claim_id，断线后用同一 claim_id 重试；只有真正派到单的领取才落表。
+        -- 记录在 SQLite 中，web 重启不丢。
+        CREATE TABLE IF NOT EXISTS claims (
+            claim_id   TEXT PRIMARY KEY,
+            worker_id  TEXT NOT NULL,
+            task_id    TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_claims_task ON claims(task_id);
+
         -- 一个 worker 同时只能有一个 COMPRESSING 任务（部分唯一索引）
         CREATE UNIQUE INDEX IF NOT EXISTS idx_one_inflight_per_worker
             ON tasks(worker_id) WHERE status = 'COMPRESSING';
@@ -100,20 +115,24 @@ def register_worker(worker_id: str) -> None:
         conn.commit()
 
 
+def _heartbeat(conn: sqlite3.Connection, worker_id: str, now: float) -> None:
+    cur = conn.execute(
+        "UPDATE workers SET last_heartbeat = ? WHERE worker_id = ?",
+        (now, worker_id),
+    )
+    if cur.rowcount == 0:
+        # 与 register 并发或数据库被重置过：幂等插入，冲突即忽略
+        conn.execute(
+            "INSERT OR IGNORE INTO workers(worker_id, last_heartbeat, started_at)"
+            " VALUES (?, ?, ?)",
+            (worker_id, now, now),
+        )
+
+
 def heartbeat(worker_id: str) -> None:
     now = time.time()
     with _lock, get_conn() as conn:
-        cur = conn.execute(
-            "UPDATE workers SET last_heartbeat = ? WHERE worker_id = ?",
-            (now, worker_id),
-        )
-        if cur.rowcount == 0:
-            # 与 register 并发或数据库被重置过：幂等插入，冲突即忽略
-            conn.execute(
-                "INSERT OR IGNORE INTO workers(worker_id, last_heartbeat, started_at)"
-                " VALUES (?, ?, ?)",
-                (worker_id, now, now),
-            )
+        _heartbeat(conn, worker_id, now)
         conn.commit()
 
 
@@ -179,10 +198,50 @@ def create_task(source_file: str, requested_worker: str | None) -> dict:
     return get_task(task_id)
 
 
-def claim_task(worker_id: str) -> dict | None:
-    """worker 拉取一个它可执行的任务（PENDING 且未指定其他 worker）。"""
+def claim_task(worker_id: str, claim_id: str | None = None) -> tuple[str, dict | None]:
+    """幂等领取任务。返回 (kind, payload)，kind 取值：
+
+    - ``"assigned"``：新派单，payload 为任务 dict；
+    - ``"resumed"``：同一 claim_id 的断线重试，原单仍在途，返回原单继续压缩；
+    - ``"empty"``：没有可派的单（未落 claims 记录，重试等同一次新领取，
+      仍按 created_at 原顺序派单）；
+    - ``"void"``：该 claim_id 已派过单，但原单已完成（DONE）或已被回收
+      （INTERRUPTED）——迟到的重试不得让原单复工、也不得领走下一单，
+      本次领取作废，payload 为诊断信息。
+
+    同事务内先回收僵尸（含本 worker 自己超时留下的在途单），再刷新本
+    worker 心跳，保证“断线超过心跳超时”的领取在恢复时确定性地看到
+    回收后的状态，而不是依赖其他抓取是否恰好触发过回收。
+    """
     now = time.time()
+    # 兼容未带领取号的客户端：等同每次新领取（无幂等保护）
+    claim_id = claim_id or uuid.uuid4().hex
     with _lock, get_conn() as conn:
+        _reap_dead_workers(conn, now)
+        _heartbeat(conn, worker_id, now)
+
+        rec = conn.execute(
+            "SELECT worker_id, task_id FROM claims WHERE claim_id = ?",
+            (claim_id,),
+        ).fetchone()
+        if rec is not None:
+            task = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (rec["task_id"],)
+            ).fetchone()
+            conn.commit()
+            if (
+                rec["worker_id"] == worker_id
+                and task is not None
+                and task["status"] == "COMPRESSING"
+                and task["worker_id"] == worker_id
+            ):
+                return "resumed", dict(task)
+            return "void", {
+                "claim_id": claim_id,
+                "task_id": rec["task_id"],
+                "task_status": task["status"] if task else "GONE",
+            }
+
         row = conn.execute(
             """
             SELECT id FROM tasks
@@ -194,7 +253,8 @@ def claim_task(worker_id: str) -> dict | None:
             (worker_id,),
         ).fetchone()
         if row is None:
-            return None
+            conn.commit()
+            return "empty", None
         # 部分唯一索引保证该 worker 没有第二个在途任务；冲突时放弃本轮
         try:
             conn.execute(
@@ -205,11 +265,16 @@ def claim_task(worker_id: str) -> dict | None:
                 """,
                 (worker_id, now, row["id"]),
             )
+            conn.execute(
+                "INSERT INTO claims(claim_id, worker_id, task_id, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (claim_id, worker_id, row["id"], now),
+            )
             conn.commit()
         except sqlite3.IntegrityError:
             conn.rollback()
-            return None
-        return get_task(row["id"])
+            return "empty", None
+        return "assigned", get_task(row["id"])
 
 
 def publish_task(task_id: str, worker_id: str, artifact: str) -> bool:
