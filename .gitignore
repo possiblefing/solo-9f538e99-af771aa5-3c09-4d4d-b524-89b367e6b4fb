@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+tests/localdata/
+.venv/
+*.db-wal
+*.db-shm

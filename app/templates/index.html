@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="refresh" content="3">
+  <title>日志归档值班台</title>
+  <style>
+    body { font-family: -apple-system, "Segoe UI", "PingFang SC", sans-serif; margin: 24px; color: #1f2937; }
+    h1 { font-size: 20px; }
+    h2 { font-size: 16px; margin-top: 28px; }
+    .cards { display: flex; gap: 12px; flex-wrap: wrap; }
+    .card { border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 18px; min-width: 150px; background: #f9fafb; }
+    .card .num { font-size: 28px; font-weight: 700; }
+    .card .label { font-size: 13px; color: #6b7280; }
+    table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 13px; }
+    th, td { border: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; }
+    th { background: #f3f4f6; }
+    .DONE { color: #047857; font-weight: 600; }
+    .COMPRESSING { color: #b45309; font-weight: 600; }
+    .PENDING { color: #4b5563; }
+    .INTERRUPTED { color: #b91c1c; font-weight: 700; }
+    .up { color: #047857; font-weight: 600; }
+    .down { color: #b91c1c; font-weight: 700; }
+    form { display: inline-block; margin-right: 8px; }
+    .muted { color: #6b7280; font-size: 12px; }
+    code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>日志归档值班台</h1>
+  <p class="muted">页面每 3 秒自动刷新；累计归档数与在途压缩数取自同一时点快照
+    （<code>archiver_snapshot_timestamp_seconds</code>）。快照时间：
+    {{ "%.3f"|format(snap.timestamp) }}</p>
+
+  <div class="cards">
+    <div class="card"><div class="num">{{ snap.archived_total }}</div><div class="label">累计归档数（已开放下载，重启保留，每任务只计一次）</div></div>
+    <div class="card"><div class="num">{{ snap.inflight }}</div><div class="label">正在压缩（在途任务数）</div></div>
+    <div class="card"><div class="num">{{ snap.pending }}</div><div class="label">排队中</div></div>
+    <div class="card"><div class="num">{{ snap.interrupted }}</div><div class="label">中断（强停时未发布）</div></div>
+    <div class="card"><div class="num">{{ snap.done }}</div><div class="label">成品数</div></div>
+  </div>
+
+  <h2>归档进程（可分别强停 / 重启）</h2>
+  <table>
+    <tr><th>进程</th><th>心跳状态</th><th>心跳年龄(秒)</th><th>当前在途任务</th><th>操作</th></tr>
+    {% for w in snap.workers %}
+    <tr>
+      <td><code>{{ w.worker_id }}</code></td>
+      <td class="{{ 'up' if w.alive else 'down' }}">{{ '运行中' if w.alive else '已停止/无心跳' }}</td>
+      <td>{{ w.heartbeat_age }}</td>
+      <td>{% if w.inflight_task %}{{ w.inflight_task.id }} ← {{ w.inflight_task.source_file }}{% else %}—{% endif %}</td>
+      <td class="muted">
+        强停：<code>docker compose kill {{ w.worker_id }}</code><br>
+        重启：<code>docker compose start {{ w.worker_id }}</code>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+
+  <h2>下发压缩任务（选择空闲进程）</h2>
+  {% for s in samples %}
+    <form method="post" action="/tasks">
+      <input type="hidden" name="source_file" value="{{ s }}">
+      <label>样例 <code>{{ s }}</code> →
+        <select name="worker_id">
+          <option value="">任意空闲进程</option>
+          {% for wid in workers %}<option value="{{ wid }}">{{ wid }}</option>{% endfor %}
+        </select>
+      </label>
+      <button type="submit">压缩</button>
+    </form>
+  {% endfor %}
+
+  <h2>任务列表</h2>
+  <table>
+    <tr><th>任务 ID</th><th>样例日志</th><th>状态</th><th>进程</th><th>成品</th><th>创建时间</th></tr>
+    {% for t in tasks %}
+    <tr>
+      <td><code>{{ t.id }}</code></td>
+      <td>{{ t.source_file }}</td>
+      <td class="{{ t.status }}">
+        {{ t.status }}
+        {% if t.status == 'INTERRUPTED' %}（强停时未发布，已从在途数剔除）{% endif %}
+      </td>
+      <td>{{ t.worker_id or '—' }}</td>
+      <td>
+        {% if t.status == 'DONE' %}
+          <a href="/download/{{ t.id }}">下载 {{ t.artifact }}</a>
+        {% else %}—{% endif %}
+      </td>
+      <td>{{ time_str(t.created_at) }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">暂无任务</td></tr>
+    {% endfor %}
+  </table>
+
+  <p><a href="/metrics" target="_blank">查看 /metrics（Prometheus 指标）</a></p>
+</body>
+</html>

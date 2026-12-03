@@ -1,0 +1,48 @@
+services:
+  web:
+    build: .
+    image: log-archiver:latest
+    environment:
+      ARCHIVER_DATA: /data
+      HEARTBEAT_TIMEOUT: "10"
+      PORT: "8000"
+    ports:
+      - "8000:8000"
+    volumes:
+      - archiver-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # 注意：worker 不设置 restart 策略，强停（kill）后保持停止，
+    # 由值班员显式 start，才能真实演示“强停/重启”语义。
+
+  archiver-1:
+    image: log-archiver:latest
+    command: ["python", "-m", "app.worker"]
+    environment:
+      WORKER_ID: archiver-1
+      WEB_URL: http://web:8000
+      ARCHIVER_DATA: /data
+    depends_on:
+      - web
+    volumes:
+      - archiver-data:/data
+    restart: "no"
+
+  archiver-2:
+    image: log-archiver:latest
+    command: ["python", "-m", "app.worker"]
+    environment:
+      WORKER_ID: archiver-2
+      WEB_URL: http://web:8000
+      ARCHIVER_DATA: /data
+    depends_on:
+      - web
+    volumes:
+      - archiver-data:/data
+    restart: "no"
+
+volumes:
+  archiver-data:
